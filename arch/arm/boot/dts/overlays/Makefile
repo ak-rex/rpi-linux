@@ -49,6 +49,19 @@ dtbo-$(CONFIG_ARCH_BCM2835) += \
 	clockworkpi-uconsole-cm4.dtbo \
 	clockworkpi-uconsole-cm4s.dtbo \
 	clockworkpi-uconsole-cm5.dtbo \
+	cardputerzero-v5.dtbo \
+	cardputerzero-v3.dtbo \
+	m5ioe1.dtbo \
+	bq27220-v5.dtbo \
+	bq27220-v3.dtbo \
+	bmi270.dtbo \
+	bmi270-bmm150.dtbo \
+	es8389-m5stack.dtbo \
+	spk-gpio24-high.dtbo \
+	spi0-spidev2-gpio22.dtbo \
+	camera-gpio16-high.dtbo \
+	camera-py12-high.dtbo \
+	mic-pyg4-high.dtbo \
 	cm-swap-i2c0.dtbo \
 	cma.dtbo \
 	crystalfontz-cfa050_pi_m.dtbo \

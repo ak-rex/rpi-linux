@@ -224,6 +224,14 @@ config KEYBOARD_GPIO_POLLED
 	  To compile this driver as a module, choose M here: the
 	  module will be called gpio_keys_polled.
 
+config KEYBOARD_TCA8418_M5STACK
+	tristate "Cardputer Zero TCA8418 keypad (M5Stack)"
+	depends on I2C && OF
+	select INPUT_MATRIXKMAP
+	help
+	  M5Stack's TCA8418 keypad driver ("m5stack,tca8418c", I2C1 0x34):
+	  three keymaps, sym/fn/shift and the LED modes.
+
 config KEYBOARD_TCA8418
 	tristate "TCA8418 Keypad Support"
 	depends on I2C

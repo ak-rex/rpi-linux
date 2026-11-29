@@ -72,6 +72,15 @@ config BMC150_MAGN
 	select IIO_BUFFER
 	select IIO_TRIGGERED_BUFFER
 
+config BMC150_MAGN_BMI270
+	tristate "Bosch BMM150 behind a BMI270 (M5Stack Cardputer Zero)"
+	depends on BMI270 && OF
+	select BMC150_MAGN
+	select REGMAP
+	help
+	  "bosch,bmm150-bmi270": the BMM150 on the BMI270's aux bus, through
+	  the mainline BMI270 and BMC150 magnetometer drivers.
+
 config BMC150_MAGN_I2C
 	tristate "Bosch BMC150 I2C Magnetometer Driver"
 	depends on I2C

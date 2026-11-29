@@ -3,6 +3,8 @@
 #define __LINUX_BQ27X00_BATTERY_H__
 
 #include <linux/power_supply.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 enum bq27xxx_chip {
 	BQ27000 = 1, /* bq27000, bq27200 */
@@ -36,6 +38,7 @@ enum bq27xxx_chip {
 	BQ28Z610,
 	BQ34Z100,
 	BQ78Z100,
+	BQ27220
 };
 
 struct bq27xxx_device_info;
@@ -63,10 +66,21 @@ struct bq27xxx_device_info {
 	int charge_design_full;
 	int voltage_min_design;
 	int voltage_max_design;
+	int rs_mohm;
+	u16 mac_cmd;
+	int mac_ret;
+	u8 mac_len;
+	u8 mac_buf[34];
 	bool removed;
 	unsigned long last_update;
 	union power_supply_propval last_status;
 	struct delayed_work work;
+	struct work_struct reset_work;
+	/* Protects reset admission, independently of the sleeping I/O lock. */
+	spinlock_t reset_lock;
+	bool reset_busy;
+	bool reset_stopping;
+	bool reset_suspended;
 	struct power_supply *bat;
 	struct list_head list;
 	struct mutex lock;

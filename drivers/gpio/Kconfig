@@ -1246,6 +1246,25 @@ config GPIO_MAX732X_IRQ
 	  Say yes here to enable the max732x to be used as an interrupt
 	  controller. It requires the driver to be built in the kernel.
 
+config GPIO_M5IOE1
+	tristate "M5Stack M5IOE1 I2C IO expander (Cardputer Zero v5)"
+	depends on I2C && OF && GPIOLIB
+	depends on PINCTRL && IIO && PWM
+	select REGMAP
+	select PINMUX
+	select PINCONF
+	select GENERIC_PINCONF
+	help
+	  M5Stack M5IOE1 (I2C1 0x4f): GPIO, pinctrl, PWM (display backlight)
+	  and ADC. Replaces the v3 board's PY32 expander.
+
+config GPIO_FORWARDER_M5STACK
+	tristate "M5Stack single-line GPIO forwarder (Cardputer Zero)"
+	depends on OF && GPIOLIB
+	help
+	  The "m5stack,gpio-forwarder" line of the board overlay (the SPI
+	  chip select it hands between the display and spidev).
+
 config GPIO_PCA953X
 	tristate "PCA95[357]x, PCA9698, TCA64xx, and MAX7310 I/O ports"
 	select REGMAP_I2C

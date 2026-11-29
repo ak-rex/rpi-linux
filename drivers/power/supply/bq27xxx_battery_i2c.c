@@ -10,6 +10,7 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/property.h>
 #include <linux/unaligned.h>
 
 #include <linux/power/bq27xxx_battery.h>
@@ -61,6 +62,8 @@ static int bq27xxx_battery_i2c_read(struct bq27xxx_device_info *di, u8 reg,
 
 	if (ret < 0)
 		return ret;
+	if (ret != ARRAY_SIZE(msg))
+		return -EIO;
 
 	if (!single)
 		ret = get_unaligned_le16(data);
@@ -110,6 +113,8 @@ static int bq27xxx_battery_i2c_bulk_read(struct bq27xxx_device_info *di, u8 reg,
 
 	if (!client->adapter)
 		return -ENODEV;
+	if (len < 1 || len > I2C_SMBUS_BLOCK_MAX)
+		return -EINVAL;
 
 	ret = i2c_smbus_read_i2c_block_data(client, reg, len, data);
 	if (ret < 0)
@@ -129,6 +134,8 @@ static int bq27xxx_battery_i2c_bulk_write(struct bq27xxx_device_info *di,
 
 	if (!client->adapter)
 		return -ENODEV;
+	if (len < 1 || len > sizeof(buf) - 1)
+		return -EINVAL;
 
 	buf[0] = reg;
 	memcpy(&buf[1], data, len);
@@ -156,10 +163,24 @@ static void bq27xxx_battery_i2c_devm_ida_free(void *data)
 static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 {
 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
+	const void *match_data;
 	struct bq27xxx_device_info *di;
+	enum bq27xxx_chip chip;
+	const char *chip_name;
 	int ret;
 	char *name;
 	long num;
+
+	match_data = device_get_match_data(&client->dev);
+	if (id) {
+		chip = id->driver_data;
+		chip_name = id->name;
+	} else if (match_data) {
+		chip = (kernel_ulong_t)match_data;
+		chip_name = client->name;
+	} else {
+		return -ENODEV;
+	}
 
 	/* Get new ID for the new battery device */
 	num = ida_alloc(&battery_id, GFP_KERNEL);
@@ -171,7 +192,7 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	name = devm_kasprintf(&client->dev, GFP_KERNEL, "%s-%ld", id->name, num);
+	name = devm_kasprintf(&client->dev, GFP_KERNEL, "%s-%ld", chip_name, num);
 	if (!name)
 		return -ENOMEM;
 
@@ -180,8 +201,10 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	di->dev = &client->dev;
-	di->chip = id->driver_data;
+	di->chip = chip;
 	di->name = name;
+
+	i2c_set_clientdata(client, di);
 
 	di->bus.read = bq27xxx_battery_i2c_read;
 	di->bus.write = bq27xxx_battery_i2c_write;
@@ -194,8 +217,6 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 
 	/* Schedule a polling after about 1 min */
 	schedule_delayed_work(&di->work, 60 * HZ);
-
-	i2c_set_clientdata(client, di);
 
 	if (client->irq) {
 		ret = request_threaded_irq(client->irq,
@@ -225,38 +246,39 @@ static void bq27xxx_battery_i2c_remove(struct i2c_client *client)
 }
 
 static const struct i2c_device_id bq27xxx_i2c_id_table[] = {
-	{ .name = "bq27200", .driver_data = BQ27000 },
-	{ .name = "bq27210", .driver_data = BQ27010 },
-	{ .name = "bq27500", .driver_data = BQ2750X },
-	{ .name = "bq27510", .driver_data = BQ2751X },
-	{ .name = "bq27520", .driver_data = BQ2752X },
-	{ .name = "bq27500-1", .driver_data = BQ27500 },
-	{ .name = "bq27510g1", .driver_data = BQ27510G1 },
-	{ .name = "bq27510g2", .driver_data = BQ27510G2 },
-	{ .name = "bq27510g3", .driver_data = BQ27510G3 },
-	{ .name = "bq27520g1", .driver_data = BQ27520G1 },
-	{ .name = "bq27520g2", .driver_data = BQ27520G2 },
-	{ .name = "bq27520g3", .driver_data = BQ27520G3 },
-	{ .name = "bq27520g4", .driver_data = BQ27520G4 },
-	{ .name = "bq27521", .driver_data = BQ27521 },
-	{ .name = "bq27530", .driver_data = BQ27530 },
-	{ .name = "bq27531", .driver_data = BQ27531 },
-	{ .name = "bq27541", .driver_data = BQ27541 },
-	{ .name = "bq27542", .driver_data = BQ27542 },
-	{ .name = "bq27546", .driver_data = BQ27546 },
-	{ .name = "bq27742", .driver_data = BQ27742 },
-	{ .name = "bq27545", .driver_data = BQ27545 },
-	{ .name = "bq27411", .driver_data = BQ27411 },
-	{ .name = "bq27421", .driver_data = BQ27421 },
-	{ .name = "bq27425", .driver_data = BQ27425 },
-	{ .name = "bq27426", .driver_data = BQ27426 },
-	{ .name = "bq27441", .driver_data = BQ27441 },
-	{ .name = "bq27621", .driver_data = BQ27621 },
-	{ .name = "bq27z561", .driver_data = BQ27Z561 },
-	{ .name = "bq28z610", .driver_data = BQ28Z610 },
-	{ .name = "bq34z100", .driver_data = BQ34Z100 },
-	{ .name = "bq78z100", .driver_data = BQ78Z100 },
-	{ }
+	{ "bq27200", BQ27000 },
+	{ "bq27210", BQ27010 },
+	{ "bq27220", BQ27220 },
+	{ "bq27500", BQ2750X },
+	{ "bq27510", BQ2751X },
+	{ "bq27520", BQ2752X },
+	{ "bq27500-1", BQ27500 },
+	{ "bq27510g1", BQ27510G1 },
+	{ "bq27510g2", BQ27510G2 },
+	{ "bq27510g3", BQ27510G3 },
+	{ "bq27520g1", BQ27520G1 },
+	{ "bq27520g2", BQ27520G2 },
+	{ "bq27520g3", BQ27520G3 },
+	{ "bq27520g4", BQ27520G4 },
+	{ "bq27521", BQ27521 },
+	{ "bq27530", BQ27530 },
+	{ "bq27531", BQ27531 },
+	{ "bq27541", BQ27541 },
+	{ "bq27542", BQ27542 },
+	{ "bq27546", BQ27546 },
+	{ "bq27742", BQ27742 },
+	{ "bq27545", BQ27545 },
+	{ "bq27411", BQ27411 },
+	{ "bq27421", BQ27421 },
+	{ "bq27425", BQ27425 },
+	{ "bq27426", BQ27426 },
+	{ "bq27441", BQ27441 },
+	{ "bq27621", BQ27621 },
+	{ "bq27z561", BQ27Z561 },
+	{ "bq28z610", BQ28Z610 },
+	{ "bq34z100", BQ34Z100 },
+	{ "bq78z100", BQ78Z100 },
+	{},
 };
 MODULE_DEVICE_TABLE(i2c, bq27xxx_i2c_id_table);
 
@@ -264,6 +286,7 @@ MODULE_DEVICE_TABLE(i2c, bq27xxx_i2c_id_table);
 static const struct of_device_id bq27xxx_battery_i2c_of_match_table[] = {
 	{ .compatible = "ti,bq27200" },
 	{ .compatible = "ti,bq27210" },
+	{ .compatible = "ti,bq27220", .data = (void *)(kernel_ulong_t)BQ27220 },
 	{ .compatible = "ti,bq27500" },
 	{ .compatible = "ti,bq27510" },
 	{ .compatible = "ti,bq27520" },

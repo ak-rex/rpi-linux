@@ -143,6 +143,13 @@ config FB_TFT_ST7735R
 	help
 	  Generic Framebuffer support for ST7735R
 
+config FB_TFT_ST7789V_M5STACK
+	tristate "FB driver for the ST7789V LCD (M5Stack Cardputer Zero)"
+	depends on FB_TFT
+	help
+	  The fbtft driver for the Cardputer Zero panel (the v5 board overlay
+	  uses DRM instead; this is for the older fbtft setup).
+
 config FB_TFT_ST7789V
 	tristate "FB driver for the ST7789V LCD Controller"
 	help

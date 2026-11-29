@@ -1315,6 +1315,8 @@ config SND_SOC_ES8375
 	tristate "Everest Semi ES8375 CODEC"
 	depends on I2C
 
+source "sound/soc/codecs/m5stack/Kconfig"
+
 config SND_SOC_ES8389
 	tristate "Everest Semi ES8389 CODEC"
 	depends on I2C

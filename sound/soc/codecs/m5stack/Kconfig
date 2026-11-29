@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# M5Stack Cardputer Zero audio (vendor drivers from m5stack/m5stack-linux-dtoverlays).
+
+config SND_SOC_ES8389_M5STACK
+	tristate "Everest ES8389/ES8390 codec (M5Stack Cardputer Zero)"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  M5Stack's ES8389 codec driver, bound as "everest,es8390" by the
+	  Cardputer Zero board overlay (I2C1 0x10). Mainline SND_SOC_ES8389
+	  only matches "everest,es8389", so both can be enabled.
+
+config SND_SOC_CARDPUTERZERO_AUDIO
+	tristate "Cardputer Zero ASoC machine driver"
+	depends on OF
+	select SND_SIMPLE_CARD_UTILS
+	help
+	  The "m5stack,cardputerzero-audio" sound card of the Cardputer Zero
+	  v5 board overlay: I2S to the ES8389, headphone detect and the
+	  speaker amplifier switch.

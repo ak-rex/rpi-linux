@@ -43,3 +43,4 @@ obj-$(CONFIG_SI7210)			+= si7210.o
 obj-$(CONFIG_TI_TMAG5273)		+= tmag5273.o
 
 obj-$(CONFIG_YAMAHA_YAS530)		+= yamaha-yas530.o
+obj-$(CONFIG_BMC150_MAGN_BMI270)	+= bmc150_magn_bmi270.o

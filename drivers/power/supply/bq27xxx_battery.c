@@ -53,7 +53,10 @@
 #include <linux/power_supply.h>
 #include <linux/slab.h>
 #include <linux/of.h>
-
+#include <linux/math64.h>
+#include <linux/minmax.h>
+#include <linux/property.h>
+#include <linux/string.h>
 #include <linux/power/bq27xxx_battery.h>
 
 #define BQ27XXX_MANUFACTURER	"Texas Instruments"
@@ -81,13 +84,104 @@
 #define BQ27Z561_FLAG_FC	BIT(5) /* Battery fully charged */
 #define BQ27Z561_FLAG_DIS_CH	BIT(6) /* Battery is discharging */
 
+/* BQ27220 BatteryStatus() flags */
+#define BQ27220_FLAG_DSG	BIT(0)
+#define BQ27220_FLAG_SYSDWN	BIT(1)
+#define BQ27220_FLAG_TDA	BIT(2)
+#define BQ27220_FLAG_BATTPRES	BIT(3)
+#define BQ27220_FLAG_FC	BIT(9)
+#define BQ27220_FLAG_OTD	BIT(10)
+#define BQ27220_FLAG_OTC	BIT(11)
+#define BQ27220_FLAG_FD	BIT(15)
+
 /* control register params */
 #define BQ27XXX_SEALED			0x20
 #define BQ27XXX_SET_CFGUPDATE		0x13
 #define BQ27XXX_SOFT_RESET		0x42
 #define BQ27XXX_RESET			0x41
 
-#define BQ27XXX_RS			(20) /* Resistor sense mOhm */
+#define BQ27220_MAC_REG			0x00
+#define BQ27220_MAC_DATA_ADDR		0x3e
+#define BQ27220_OP_STATUS		0x3a
+#define BQ27220_OP_STATUS_FLAGS		0x3b
+#define BQ27220_OP_STATUS_SEC_SHIFT	1
+#define BQ27220_OP_STATUS_SEC_MASK	GENMASK(2, 1)
+#define BQ27220_OP_STATUS_SEC_FULL	(0x01 << BQ27220_OP_STATUS_SEC_SHIFT)
+#define BQ27220_OP_STATUS_SEC_UNSEALED	(0x02 << BQ27220_OP_STATUS_SEC_SHIFT)
+#define BQ27220_OP_STATUS_SEC_SEALED	(0x03 << BQ27220_OP_STATUS_SEC_SHIFT)
+#define BQ27220_MAC_DATA		0x40
+#define BQ27220_MAC_DATA_SUM		0x60
+#define BQ27220_MAC_DATA_LEN		0x61
+#define BQ27220_MAC_DATA_BLOCK_LEN	32
+#define BQ27220_MAC_DATA_LEN_OVERHEAD	4 /* address + checksum/length */
+#define BQ27220_MAC_DATA_MAX		BQ27220_MAC_DATA_BLOCK_LEN
+#define BQ27220_REG_VOLTAGE		0x08 /* Voltage(), measured voltage */
+#define BQ27220_REG_CURRENT		0x0c /* Current(), instantaneous current */
+#define BQ27220_REG_AVERAGE_CURRENT	0x14 /* AverageCurrent() */
+
+#define BQ27220_MAC_SEALED		0x0030
+#define BQ27220_MAC_BAT_INSERT		0x000d
+#define BQ27220_MAC_ENTER_CFG_UPDATE	0x0090
+#define BQ27220_MAC_EXIT_CFG_REINIT	0x0091
+#define BQ27220_MAC_FULL_ACCESS		0xffff
+#define BQ27220_TRM_UNSEAL_KEY		0x8000
+
+/* CFGUPDATE is bit 2 of the OperationStatus() high byte at 0x3B. */
+#define BQ27220_OP_STATUS_CFGUP	BIT(2)
+
+#define BQ27220_DM_FULL_CHARGE_CAP	0x929d
+#define BQ27220_DEFAULT_FCC_MAH		3000
+#define BQ27220_FCC_INIT_MIN_MAH		250
+/* Capacity mapping is enabled by default; set to 0 only to disable it. */
+#ifndef BQ27220_FCC_INIT_USE_RECOMMENDED
+#define BQ27220_FCC_INIT_USE_RECOMMENDED	1350
+#endif
+#if BQ27220_FCC_INIT_USE_RECOMMENDED > 0
+#define BQ27220_FCC_INIT_TARGET_MAH	BQ27220_FCC_INIT_USE_RECOMMENDED
+#endif
+#define BQ27220_DEFAULT_FIXED_EDV0_MV	3000
+#define BQ27220_DM_DESIGN_CAPACITY	0x929f
+#define BQ27220_DM_DESIGN_VOLTAGE	0x92a3
+#define BQ27220_DM_CHARGE_TERM_VOLTAGE	0x92a5
+#define BQ27220_DM_EMF			0x92a7
+#define BQ27220_DM_GAUGING_CONFIG	0x929b
+#define BQ27220_DM_CEDV_C0		0x92a9
+#define BQ27220_DM_CEDV_R0		0x92ab
+#define BQ27220_DM_CEDV_T0		0x92ad
+#define BQ27220_DM_CEDV_R1		0x92af
+#define BQ27220_DM_CEDV_TC		0x92b1
+#define BQ27220_DM_CEDV_C1		0x92b2
+#define BQ27220_DM_FIXED_EDV0		0x92b4
+#define BQ27220_DM_EDV1		0x92b7
+#define BQ27220_DM_EDV2		0x92ba
+#define BQ27220_DM_START_DOD0		0x92bd
+#define BQ27220_DM_START_DOD10		0x92bf
+#define BQ27220_DM_START_DOD20		0x92c1
+#define BQ27220_DM_START_DOD30		0x92c3
+#define BQ27220_DM_START_DOD40		0x92c5
+#define BQ27220_DM_START_DOD50		0x92c7
+#define BQ27220_DM_START_DOD60		0x92c9
+#define BQ27220_DM_START_DOD70		0x92cb
+#define BQ27220_DM_START_DOD80		0x92cd
+#define BQ27220_DM_START_DOD90		0x92cf
+#define BQ27220_DM_START_DOD100		0x92d1
+#define BQ27220_DM_CURRENT_DEADBAND	0x91de
+#define BQ27220_DM_SLEEP_CURRENT	0x9217
+#define BQ27220_DM_HIBERNATE_CURRENT	0x9221
+#define BQ27220_DM_SMOOTHING_CONFIG	0x9271
+#define BQ27220_DM_SMOOTHING_START_VOLTAGE	0x9272
+#define BQ27220_DM_SMOOTHING_DELTA_VOLTAGE	0x9274
+#define BQ27220_DM_MAX_SMOOTHING_CURRENT	0x9276
+#define BQ27220_DM_EOC_SMOOTH_CURRENT	0x927b
+#define BQ27220_DM_EOC_SMOOTH_CURRENT_TIME	0x927c
+#define BQ27220_DM_OPERATION_CONFIG_A	0x9206
+#define BQ27220_DM_OP_CFG_A_TEMPS	BIT(15)
+#define BQ27220_DM_OP_CFG_A_BI_PUP_EN	BIT(5)
+#define BQ27220_DM_OP_CFG_A_BI_ENABLE	BIT(7)
+#define BQ27220_DM_BATTERY_LOW		0x9251
+#define BQ27220_DM_NEAR_FULL		0x926b
+
+#define BQ27XXX_DEFAULT_RS		10 /* Resistor sense mOhm */
 #define BQ27XXX_POWER_CONSTANT		(29200) /* 29.2 µV^2 * 1000 */
 #define BQ27XXX_CURRENT_CONSTANT	(3570) /* 3.57 µV * 1000 */
 
@@ -330,7 +424,7 @@ static u8
 		[BQ27XXX_REG_FLAGS] = 0x0a,
 		[BQ27XXX_REG_TTE] = 0x16,
 		[BQ27XXX_REG_TTF] = INVALID_REG_ADDR,
-		[BQ27XXX_REG_TTES] = 0x1a,
+		[BQ27XXX_REG_TTES] = 0x1c,
 		[BQ27XXX_REG_TTECP] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_NAC] = 0x0c,
 		[BQ27XXX_REG_RC] = 0x10,
@@ -409,6 +503,34 @@ static u8
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x24,
 		BQ27XXX_DM_REG_ROWS,
+	},
+	bq27220_regs[BQ27XXX_REG_MAX] = {
+		[BQ27XXX_REG_CTRL]      = 0x00,
+		[BQ27XXX_REG_TEMP]      = 0x06,
+		[BQ27XXX_REG_INT_TEMP]  = 0x28,
+		[BQ27XXX_REG_VOLT]      = BQ27220_REG_VOLTAGE,
+		[BQ27XXX_REG_AI]        = BQ27220_REG_AVERAGE_CURRENT,
+		[BQ27XXX_REG_FLAGS]     = 0x0A,
+		[BQ27XXX_REG_TTE]       = 0x16,
+		[BQ27XXX_REG_TTF]       = 0x18,
+		[BQ27XXX_REG_TTES]      = 0x1C,   // StandbyTimeToEmpty
+		[BQ27XXX_REG_TTECP]     = 0x20,   // MaxLoadTimeToEmpty (approximate)
+		[BQ27XXX_REG_NAC]       = INVALID_REG_ADDR,  // No such register
+		[BQ27XXX_REG_RC]        = 0x10,   // RemainingCapacity
+		[BQ27XXX_REG_FCC]       = 0x12,
+		[BQ27XXX_REG_CYCT]      = 0x2A,
+		[BQ27XXX_REG_AE]        = INVALID_REG_ADDR,
+		[BQ27XXX_REG_SOC]       = 0x2C,
+		[BQ27XXX_REG_DCAP]      = 0x3C,   // DesignCapacity
+		[BQ27XXX_REG_AP]        = 0x24,   // AveragePower
+		[BQ27XXX_REG_SEDVF]     = INVALID_REG_ADDR,
+		[BQ27XXX_REG_PKCFG]     = INVALID_REG_ADDR,
+		/* BQ27220 data memory updates need the MAC protocol. */
+		[BQ27XXX_DM_CTRL]       = INVALID_REG_ADDR,
+		[BQ27XXX_DM_CLASS]      = INVALID_REG_ADDR,
+		[BQ27XXX_DM_BLOCK]      = INVALID_REG_ADDR,
+		[BQ27XXX_DM_DATA]       = INVALID_REG_ADDR,
+		[BQ27XXX_DM_CKSUM]      = INVALID_REG_ADDR,
 	},
 #define bq27542_regs bq27541_regs
 #define bq27546_regs bq27541_regs
@@ -495,7 +617,7 @@ static u8
 		[BQ27XXX_REG_RC] = 0x10,
 		[BQ27XXX_REG_FCC] = 0x12,
 		[BQ27XXX_REG_CYCT] = 0x2a,
-		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
+		[BQ27XXX_REG_AE] = 0x22,
 		[BQ27XXX_REG_SOC] = 0x2c,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x22,
@@ -516,7 +638,7 @@ static u8
 		[BQ27XXX_REG_RC] = 0x10,
 		[BQ27XXX_REG_FCC] = 0x12,
 		[BQ27XXX_REG_CYCT] = 0x2a,
-		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
+		[BQ27XXX_REG_AE] = 0x22,
 		[BQ27XXX_REG_SOC] = 0x2c,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x22,
@@ -765,6 +887,26 @@ static enum power_supply_property bq27541_props[] = {
 #define bq27546_props bq27541_props
 #define bq27742_props bq27541_props
 
+static enum power_supply_property bq27220_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW,
+	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
+	POWER_SUPPLY_PROP_POWER_AVG,
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_MANUFACTURER,
+};
+
 static enum power_supply_property bq27545_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_PRESENT,
@@ -911,6 +1053,7 @@ enum bq27xxx_dm_reg_id {
 	BQ27XXX_DM_TERMINATE_VOLTAGE,
 };
 
+#define bq27220_dm_regs NULL
 #define bq27000_dm_regs NULL
 #define bq27010_dm_regs NULL
 #define bq2750x_dm_regs NULL
@@ -1007,6 +1150,7 @@ static struct bq27xxx_dm_reg bq27621_dm_regs[] = {
 #define BQ27XXX_O_SOC_SI	BIT(6) /* SoC is single register */
 #define BQ27XXX_O_HAS_CI	BIT(7) /* has Capacity Inaccurate flag */
 #define BQ27XXX_O_MUL_CHEM	BIT(8) /* multiple chemistries supported */
+#define BQ27XXX_O_BQ27220	BIT(9) /* BQ27220 BatteryStatus() layout */
 
 #define BQ27XXX_DATA(ref, key, opt) {		\
 	.opts = (opt),				\
@@ -1041,6 +1185,7 @@ static struct {
 	[BQ27530]   = BQ27XXX_DATA(bq27530,   0         , BQ27XXX_O_UTOT),
 	[BQ27531]   = BQ27XXX_DATA(bq27531,   0         , BQ27XXX_O_UTOT),
 	[BQ27541]   = BQ27XXX_DATA(bq27541,   0         , BQ27XXX_O_OTDC),
+	[BQ27220]   = BQ27XXX_DATA(bq27220,   0x04143672, BQ27XXX_O_BQ27220),
 	[BQ27542]   = BQ27XXX_DATA(bq27542,   0         , BQ27XXX_O_OTDC),
 	[BQ27546]   = BQ27XXX_DATA(bq27546,   0         , BQ27XXX_O_OTDC),
 	[BQ27742]   = BQ27XXX_DATA(bq27742,   0         , BQ27XXX_O_OTDC),
@@ -1222,12 +1367,37 @@ static inline int bq27xxx_write_block(struct bq27xxx_device_info *di, int reg_in
 
 static int bq27xxx_battery_seal(struct bq27xxx_device_info *di)
 {
+	u16 cmd = (di->opts & BQ27XXX_O_BQ27220) ?
+		  BQ27220_MAC_SEALED : BQ27XXX_SEALED;
 	int ret;
 
-	ret = bq27xxx_write(di, BQ27XXX_REG_CTRL, BQ27XXX_SEALED, false);
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		ret = di->bus.read(di, BQ27220_OP_STATUS, false);
+		if (ret < 0)
+			return ret;
+		if ((ret & BQ27220_OP_STATUS_SEC_MASK) ==
+		    BQ27220_OP_STATUS_SEC_SEALED)
+			return 0;
+	}
+
+	ret = bq27xxx_write(di, BQ27XXX_REG_CTRL, cmd, false);
 	if (ret < 0) {
 		dev_err(di->dev, "bus error on seal: %d\n", ret);
 		return ret;
+	}
+
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		BQ27XXX_MSLEEP(10);
+		ret = di->bus.read(di, BQ27220_OP_STATUS, false);
+		if (ret < 0)
+			return ret;
+		if ((ret & BQ27220_OP_STATUS_SEC_MASK) !=
+		    BQ27220_OP_STATUS_SEC_SEALED) {
+			dev_err(di->dev,
+				"failed to enter SEALED state, OperationStatus 0x%04x\n",
+				ret);
+			return -EACCES;
+		}
 	}
 
 	return 0;
@@ -1236,6 +1406,27 @@ static int bq27xxx_battery_seal(struct bq27xxx_device_info *di)
 static int bq27xxx_battery_unseal(struct bq27xxx_device_info *di)
 {
 	int ret;
+	u16 sec;
+
+	/* BQ27220 accepts control commands even when already unlocked.  Avoid
+	 * replaying the key sequence, which can make repeated FCC restores
+	 * dependent on the gauge's command timing. */
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		ret = di->bus.read(di, BQ27220_OP_STATUS, false);
+		if (ret < 0)
+			return ret;
+
+		sec = ret & BQ27220_OP_STATUS_SEC_MASK;
+		if (sec == BQ27220_OP_STATUS_SEC_UNSEALED ||
+		    sec == BQ27220_OP_STATUS_SEC_FULL)
+			return 0;
+		if (sec != BQ27220_OP_STATUS_SEC_SEALED) {
+			dev_err(di->dev,
+				"cannot unseal from unsupported SEC state, OperationStatus 0x%04x\n",
+				ret);
+			return -EACCES;
+		}
+	}
 
 	if (di->unseal_key == 0) {
 		dev_err(di->dev, "unseal failed due to missing key\n");
@@ -1246,15 +1437,666 @@ static int bq27xxx_battery_unseal(struct bq27xxx_device_info *di)
 	if (ret < 0)
 		goto out;
 
+	if (di->opts & BQ27XXX_O_BQ27220)
+		BQ27XXX_MSLEEP(50);
+
 	ret = bq27xxx_write(di, BQ27XXX_REG_CTRL, (u16)di->unseal_key, false);
 	if (ret < 0)
 		goto out;
+
+	if (di->opts & BQ27XXX_O_BQ27220)
+		BQ27XXX_MSLEEP(50);
+
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		ret = di->bus.read(di, BQ27220_OP_STATUS, false);
+		if (ret < 0)
+			return ret;
+		if ((ret & BQ27220_OP_STATUS_SEC_MASK) !=
+		    BQ27220_OP_STATUS_SEC_UNSEALED &&
+		    (ret & BQ27220_OP_STATUS_SEC_MASK) !=
+		    BQ27220_OP_STATUS_SEC_FULL) {
+			/*
+			 * SLUUBD4A documents 0x8000/0x8000 as the ROM default,
+			 * while older examples use 0x0414/0x3672.  Keep the
+			 * existing key first for already-configured parts, then
+			 * try the documented ROM default when it is rejected.
+			 */
+			if (di->unseal_key != ((u32)BQ27220_TRM_UNSEAL_KEY << 16 |
+						BQ27220_TRM_UNSEAL_KEY)) {
+				ret = bq27xxx_write(di, BQ27XXX_REG_CTRL,
+						    BQ27220_TRM_UNSEAL_KEY, false);
+				if (ret < 0)
+					goto out;
+				BQ27XXX_MSLEEP(50);
+				ret = bq27xxx_write(di, BQ27XXX_REG_CTRL,
+						    BQ27220_TRM_UNSEAL_KEY, false);
+				if (ret < 0)
+					goto out;
+				BQ27XXX_MSLEEP(50);
+
+				ret = di->bus.read(di, BQ27220_OP_STATUS, false);
+				if (ret < 0)
+					return ret;
+			}
+
+			if ((ret & BQ27220_OP_STATUS_SEC_MASK) !=
+			    BQ27220_OP_STATUS_SEC_UNSEALED &&
+			    (ret & BQ27220_OP_STATUS_SEC_MASK) !=
+			    BQ27220_OP_STATUS_SEC_FULL) {
+				dev_err(di->dev,
+					"unseal key rejected, OperationStatus 0x%04x\n",
+					ret);
+				return -EACCES;
+			}
+		}
+	}
 
 	return 0;
 
 out:
 	dev_err(di->dev, "bus error on unseal: %d\n", ret);
 	return ret;
+}
+
+static int bq27220_battery_mac_cmd(struct bq27xxx_device_info *di, u16 cmd)
+{
+	int ret;
+
+	if (!di->bus.write)
+		return -EOPNOTSUPP;
+
+	ret = di->bus.write(di, BQ27220_MAC_REG, cmd, false);
+	if (ret < 0)
+		dev_err(di->dev, "bus error on bq27220 mac cmd 0x%04x: %d\n",
+			cmd, ret);
+
+	return ret;
+}
+
+static int bq27220_battery_mac_xfer(struct bq27xxx_device_info *di, u16 cmd,
+				    u8 read_len)
+{
+	int ret;
+
+	if (read_len > BQ27220_MAC_DATA_MAX)
+		return -EINVAL;
+
+	ret = bq27220_battery_mac_cmd(di, cmd);
+	if (ret < 0)
+		return ret;
+
+	di->mac_cmd = cmd;
+	di->mac_len = 0;
+	memset(di->mac_buf, 0, sizeof(di->mac_buf));
+
+	if (!read_len)
+		return 0;
+
+	if (!di->bus.read_bulk)
+		return -EOPNOTSUPP;
+
+	BQ27XXX_MSLEEP(10);
+
+	ret = di->bus.read_bulk(di, BQ27220_MAC_DATA, di->mac_buf,
+				read_len);
+	if (ret < 0)
+		return ret;
+
+	di->mac_len = read_len;
+
+	return 0;
+}
+
+static ssize_t bq27220_mac_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+	ssize_t len;
+	int i;
+
+	if (!di || !(di->opts & BQ27XXX_O_BQ27220))
+		return -ENODEV;
+
+	mutex_lock(&di->lock);
+
+	len = sysfs_emit(buf, "cmd=0x%04x ret=%d len=%u",
+			 di->mac_cmd, di->mac_ret, di->mac_len);
+	if (di->mac_len)
+		len += sysfs_emit_at(buf, len, " data=");
+
+	for (i = 0; i < di->mac_len; i++)
+		len += sysfs_emit_at(buf, len, "%s%02x", i ? " " : "",
+				     di->mac_buf[i]);
+
+	len += sysfs_emit_at(buf, len, "\n");
+
+	mutex_unlock(&di->lock);
+
+	return len;
+}
+
+static ssize_t bq27220_mac_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+	unsigned int cmd, read_len = 0;
+	int fields, ret;
+
+	if (!di || !(di->opts & BQ27XXX_O_BQ27220))
+		return -ENODEV;
+
+	fields = sscanf(buf, "%x %u", &cmd, &read_len);
+	if (fields < 1)
+		return -EINVAL;
+
+	if (cmd > 0xffff || read_len > BQ27220_MAC_DATA_MAX)
+		return -EINVAL;
+
+	mutex_lock(&di->lock);
+	ret = bq27220_battery_mac_xfer(di, cmd, read_len);
+	di->mac_ret = ret;
+	mutex_unlock(&di->lock);
+
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR(bq27xxx_mac, 0600, bq27220_mac_show, bq27220_mac_store);
+
+static int bq27220_battery_full_access(struct bq27xxx_device_info *di)
+{
+	int ret;
+	u16 sec;
+
+	ret = di->bus.read(di, BQ27220_OP_STATUS, false);
+	if (ret < 0)
+		return ret;
+	sec = ret & BQ27220_OP_STATUS_SEC_MASK;
+	if (sec == BQ27220_OP_STATUS_SEC_FULL)
+		return 0;
+	if (sec != BQ27220_OP_STATUS_SEC_UNSEALED) {
+		dev_err(di->dev,
+			"cannot enter full access from SEC state, OperationStatus 0x%04x\n",
+			ret);
+		return -EACCES;
+	}
+
+	ret = bq27220_battery_mac_cmd(di, BQ27220_MAC_FULL_ACCESS);
+	if (ret < 0)
+		return ret;
+
+	BQ27XXX_MSLEEP(50);
+
+	ret = bq27220_battery_mac_cmd(di, BQ27220_MAC_FULL_ACCESS);
+	if (ret < 0)
+		return ret;
+
+	BQ27XXX_MSLEEP(50);
+
+	ret = di->bus.read(di, BQ27220_OP_STATUS, false);
+	if (ret < 0)
+		return ret;
+	if ((ret & BQ27220_OP_STATUS_SEC_MASK) != BQ27220_OP_STATUS_SEC_FULL) {
+		dev_err(di->dev,
+			"failed to enter full access, OperationStatus 0x%04x\n", ret);
+		return -EACCES;
+	}
+
+	return 0;
+}
+
+static int bq27220_battery_wait_cfgupdate(struct bq27xxx_device_info *di,
+					  bool active)
+{
+	int ret, flags = 0, try = 20;
+
+	do {
+		BQ27XXX_MSLEEP(100);
+		ret = di->bus.read(di, BQ27220_OP_STATUS_FLAGS, true);
+		if (ret < 0)
+			return ret;
+		flags = ret;
+		if (!!(flags & BQ27220_OP_STATUS_CFGUP) == active)
+			return 0;
+	} while (--try);
+
+	dev_err(di->dev,
+		"timed out waiting for bq27220 cfgupdate %d, flags 0x%02x\n",
+		active, flags);
+	return -ETIMEDOUT;
+}
+
+static int bq27220_battery_set_cfgupdate(struct bq27xxx_device_info *di,
+					 bool active)
+{
+	u16 cmd = active ? BQ27220_MAC_ENTER_CFG_UPDATE :
+			   BQ27220_MAC_EXIT_CFG_REINIT;
+	int ret;
+
+	ret = bq27220_battery_mac_cmd(di, cmd);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * The TRM requires a long delay before polling CFGUPDATE after
+	 * ENTER_CFG_UPDATE.
+	 */
+	if (active)
+		BQ27XXX_MSLEEP(2000);
+
+	return bq27220_battery_wait_cfgupdate(di, active);
+}
+
+/*
+ * ENTER_CFG_UPDATE can have completed even when its polling step reports a
+ * timeout.  Re-read the status before deciding whether an exit command is
+ * needed; sending EXIT_CFG_UPDATE while the gauge never entered the mode can
+ * otherwise alter normal operation unexpectedly.
+ */
+static int bq27220_battery_cfgupdate_active(struct bq27xxx_device_info *di)
+{
+	int flags;
+
+	flags = di->bus.read(di, BQ27220_OP_STATUS_FLAGS, true);
+	if (flags < 0)
+		return flags;
+
+	return !!(flags & BQ27220_OP_STATUS_CFGUP);
+}
+
+static int bq27220_battery_select_dm(struct bq27xxx_device_info *di,
+				      u16 addr, u8 *block_len)
+{
+	int ret, data_len;
+
+	ret = di->bus.write(di, BQ27220_MAC_DATA_ADDR, addr, false);
+	if (ret < 0)
+		return ret;
+
+	BQ27XXX_MSLEEP(10);
+
+	data_len = di->bus.read(di, BQ27220_MAC_DATA_LEN, true);
+	if (data_len < 0)
+		return data_len;
+	if (data_len < BQ27220_MAC_DATA_LEN_OVERHEAD ||
+	    data_len > BQ27220_MAC_DATA_LEN_OVERHEAD +
+			BQ27220_MAC_DATA_BLOCK_LEN)
+		return -EINVAL;
+
+	*block_len = data_len - BQ27220_MAC_DATA_LEN_OVERHEAD;
+	return 0;
+}
+
+static int bq27220_battery_read_dm_reg(struct bq27xxx_device_info *di,
+				       u16 addr, u16 *val)
+{
+	u8 data[2], block_len;
+	int ret;
+
+	ret = bq27220_battery_select_dm(di, addr, &block_len);
+	if (ret < 0)
+		return ret;
+	if (block_len < sizeof(data))
+		return -EINVAL;
+
+	ret = di->bus.read_bulk(di, BQ27220_MAC_DATA, data, sizeof(data));
+	if (ret < 0)
+		return ret;
+
+	*val = ((u16)data[0] << 8) | data[1];
+
+	return 0;
+}
+
+static int bq27220_battery_write_dm_reg(struct bq27xxx_device_info *di,
+					u16 addr, u16 val)
+{
+	u8 data[BQ27220_MAC_DATA_BLOCK_LEN], block_len, commit[2];
+	unsigned int sum = 0;
+	int ret, i;
+
+	ret = bq27220_battery_select_dm(di, addr, &block_len);
+	if (ret < 0)
+		return ret;
+	if (block_len < 2)
+		return -EINVAL;
+
+	ret = di->bus.read_bulk(di, BQ27220_MAC_DATA, data, block_len);
+	if (ret < 0)
+		return ret;
+
+	data[0] = val >> 8;
+	data[1] = val & 0xff;
+
+	/* MACDataSum is the complement of ManufacturerAccessControl address
+	 * bytes plus the complete MACData block (TRM 2.30 / 4.6). */
+	sum += addr & 0xff;
+	sum += addr >> 8;
+	for (i = 0; i < block_len; i++)
+		sum += data[i];
+
+	commit[0] = ~sum;
+	commit[1] = block_len + BQ27220_MAC_DATA_LEN_OVERHEAD;
+
+	ret = di->bus.write_bulk(di, BQ27220_MAC_DATA, data,
+				 block_len);
+	if (ret < 0)
+		return ret;
+
+	BQ27XXX_MSLEEP(10);
+
+	ret = di->bus.write_bulk(di, BQ27220_MAC_DATA_SUM, commit,
+				 sizeof(commit));
+	if (ret < 0)
+		return ret;
+
+	BQ27XXX_MSLEEP(20);
+
+	return 0;
+}
+
+static int bq27220_battery_read_dm_u8(struct bq27xxx_device_info *di,
+				      u16 addr, u8 *val)
+{
+	u8 block_len;
+	int ret;
+
+	ret = bq27220_battery_select_dm(di, addr, &block_len);
+	if (ret < 0)
+		return ret;
+	if (!block_len)
+		return -EINVAL;
+
+	ret = di->bus.read_bulk(di, BQ27220_MAC_DATA, val, sizeof(*val));
+	if (ret < 0)
+		return ret;
+
+	return 0;
+}
+
+static int bq27220_battery_write_dm_u8(struct bq27xxx_device_info *di,
+				       u16 addr, u8 val)
+{
+	u8 data[BQ27220_MAC_DATA_BLOCK_LEN], block_len, commit[2];
+	unsigned int sum = 0;
+	int ret, i;
+
+	ret = bq27220_battery_select_dm(di, addr, &block_len);
+	if (ret < 0)
+		return ret;
+	if (!block_len)
+		return -EINVAL;
+
+	ret = di->bus.read_bulk(di, BQ27220_MAC_DATA, data, block_len);
+	if (ret < 0)
+		return ret;
+
+	data[0] = val;
+
+	sum += addr & 0xff;
+	sum += addr >> 8;
+	for (i = 0; i < block_len; i++)
+		sum += data[i];
+
+	commit[0] = ~sum;
+	commit[1] = block_len + BQ27220_MAC_DATA_LEN_OVERHEAD;
+
+	ret = di->bus.write_bulk(di, BQ27220_MAC_DATA, data,
+				 block_len);
+	if (ret < 0)
+		return ret;
+
+	BQ27XXX_MSLEEP(10);
+
+	ret = di->bus.write_bulk(di, BQ27220_MAC_DATA_SUM, commit,
+				 sizeof(commit));
+	if (ret < 0)
+		return ret;
+
+	BQ27XXX_MSLEEP(20);
+
+	return 0;
+}
+
+static int bq27220_battery_update_dm_reg(struct bq27xxx_device_info *di,
+					 const char *name, u16 addr,
+					 int val, int min, int max,
+					 bool *updated, bool force)
+{
+	u16 old;
+	int ret;
+
+	if (val < min || val > max) {
+		dev_err(di->dev, "invalid bq27220 %s %d\n", name, val);
+		return -EINVAL;
+	}
+
+	ret = bq27220_battery_read_dm_reg(di, addr, &old);
+	if (ret < 0) {
+		dev_err(di->dev, "failed to read bq27220 %s: %d\n", name,
+			ret);
+		return ret;
+	}
+
+	if (!force && old == val) {
+		dev_info(di->dev, "bq27220 %s has %d\n", name, val);
+		return 0;
+	}
+#if BQ27220_FCC_INIT_USE_RECOMMENDED > 0
+	if(strcmp(name, "full-charge-capacity") != 0) {
+#endif
+		dev_info(di->dev, "update bq27220 %s from %u to %d\n", name, old,
+			val);
+#if BQ27220_FCC_INIT_USE_RECOMMENDED > 0
+}
+#endif
+	ret = bq27220_battery_write_dm_reg(di, addr, (u16)val);
+	if (ret < 0) {
+		dev_err(di->dev, "failed to write bq27220 %s: %d\n", name,
+			ret);
+		return ret;
+	}
+
+	ret = bq27220_battery_read_dm_reg(di, addr, &old);
+	if (ret < 0) {
+		dev_err(di->dev, "failed to verify bq27220 %s: %d\n", name,
+			ret);
+		return ret;
+	}
+
+	if (old != val) {
+		dev_err(di->dev,
+			"failed to verify bq27220 %s: read %u after writing %d\n",
+			name, old, val);
+		return -EIO;
+	}
+
+	*updated = true;
+
+	return 0;
+}
+
+/*
+ * Userspace persistence hook for the learned Full Charge Capacity.
+ *
+ * FullChargeCapacity() (command 0x12) is read-only: the value comes from the
+ * volatile data memory parameter Learned Full Charge Capacity (0x929D), which
+ * is lost when the gauge loses power. Userspace can poll charge_full every
+ * minute, save the value, and restore it here after a cold boot.
+ *
+ *   read  -> current FCC in uAh (same unit as charge_full)
+ *   write <- uAh, stored as mAh into data memory 0x929D
+ * The attribute is exposed as bq27xxx_fcc on the underlying I2C device;
+ * the standard power_supply charge_full property remains read-only.
+ *
+ * A write needs unseal + CONFIG UPDATE and takes a few seconds, so call it
+ * once at boot instead of periodically.
+ *
+ * NOTE: bq27xxx_fcc is currently disabled (see #if 0 below); the raw FCC is
+ * no longer exposed to userspace.
+ */
+#if BQ27220_FCC_INIT_USE_RECOMMENDED > 0
+static int bq27220_fcc_design_mah(struct bq27xxx_device_info *di)
+{
+	int dcap;
+
+	if (di->charge_design_full > 0)
+		return di->charge_design_full / 1000;
+	dcap = bq27xxx_read(di, BQ27XXX_REG_DCAP, false);
+	if (dcap > 0)
+		di->charge_design_full = dcap * 1000;
+	return dcap;
+}
+#endif
+
+#if 0 /* bq27xxx_fcc disabled: hide the raw gauge FCC value from userspace */
+static ssize_t bq27xxx_fcc_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+	int fcc;
+
+	if (!di || !(di->opts & BQ27XXX_O_BQ27220))
+		return -ENODEV;
+
+	mutex_lock(&di->lock);
+	fcc = bq27xxx_read(di, BQ27XXX_REG_FCC, false);
+
+	if (fcc < 0)
+		goto out_unlock;
+	if (fcc > 32767) {
+		fcc = -EIO;
+		goto out_unlock;
+	}
+out_unlock:
+	mutex_unlock(&di->lock);
+	return fcc < 0 ? fcc : sysfs_emit(buf, "%d\n", fcc * 1000);
+}
+
+static ssize_t bq27xxx_fcc_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+	bool updated = false;
+	bool cfgupdate_active = false;
+	u16 fcc_mah;
+	long long uah;
+	int ret, cleanup_ret, cfgupdate_state;
+
+	if (!di || !(di->opts & BQ27XXX_O_BQ27220))
+		return -ENODEV;
+
+	if (kstrtoll(buf, 10, &uah))
+		return -EINVAL;
+
+	/* Validate before converting to u16, or a large value can wrap. */
+	if (uah <= 0 || uah > 32767LL * 1000 + 499)
+		return -ERANGE;
+
+	fcc_mah = (uah + 500) / 1000;
+	if (!fcc_mah)
+		return -ERANGE;
+
+	mutex_lock(&di->lock);
+
+	ret = bq27xxx_battery_unseal(di);
+	if (ret < 0)
+		goto out_seal;
+
+	ret = bq27220_battery_full_access(di);
+	if (ret < 0)
+		goto out_seal;
+
+	ret = bq27220_battery_set_cfgupdate(di, true);
+	if (ret < 0) {
+		cfgupdate_state = bq27220_battery_cfgupdate_active(di);
+		if (cfgupdate_state < 0)
+			dev_warn(di->dev,
+				 "cannot determine CFGUPDATE state after enter failure: %d\n",
+				 cfgupdate_state);
+		else
+			cfgupdate_active = cfgupdate_state;
+		goto out_exit_cfgupdate;
+	}
+	cfgupdate_active = true;
+
+	ret = bq27220_battery_update_dm_reg(di, "full-charge-capacity",
+						    BQ27220_DM_FULL_CHARGE_CAP,
+						    fcc_mah, 0, 32767, &updated,
+						    false);
+
+out_exit_cfgupdate:
+	if (cfgupdate_active) {
+		cleanup_ret = bq27220_battery_set_cfgupdate(di, false);
+		if (cleanup_ret < 0) {
+			dev_err(di->dev, "failed to exit bq27220 cfgupdate\n");
+			if (ret >= 0)
+				ret = cleanup_ret;
+		} else {
+			cfgupdate_active = false;
+		}
+	}
+
+out_seal:
+	cleanup_ret = bq27xxx_battery_seal(di);
+	if (cleanup_ret < 0 && ret >= 0)
+		ret = cleanup_ret;
+	mutex_unlock(&di->lock);
+
+	if (ret >= 0 && updated)
+		power_supply_changed(di->bat);
+
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR_RW(bq27xxx_fcc);
+#endif /* 0 */
+
+static int bq27220_battery_update_dm_u8(struct bq27xxx_device_info *di,
+					const char *name, u16 addr,
+					u8 val, bool *updated, bool force)
+{
+	u8 old;
+	int ret;
+
+	ret = bq27220_battery_read_dm_u8(di, addr, &old);
+	if (ret < 0) {
+		dev_err(di->dev, "failed to read bq27220 %s: %d\n", name,
+			ret);
+		return ret;
+	}
+
+	if (!force && old == val) {
+		dev_info(di->dev, "bq27220 %s has %u\n", name, val);
+		return 0;
+	}
+
+	dev_info(di->dev, "update bq27220 %s from %u to %u\n", name, old,
+		 val);
+
+	ret = bq27220_battery_write_dm_u8(di, addr, val);
+	if (ret < 0) {
+		dev_err(di->dev, "failed to write bq27220 %s: %d\n", name,
+			ret);
+		return ret;
+	}
+
+	ret = bq27220_battery_read_dm_u8(di, addr, &old);
+	if (ret < 0) {
+		dev_err(di->dev, "failed to verify bq27220 %s: %d\n", name,
+			ret);
+		return ret;
+	}
+
+	if (old != val) {
+		dev_err(di->dev,
+			"failed to verify bq27220 %s: read %u after writing %u\n",
+			name, old, val);
+		return -EIO;
+	}
+
+	*updated = true;
+
+	return 0;
 }
 
 static u8 bq27xxx_battery_checksum_dm_block(struct bq27xxx_dm_buf *buf)
@@ -1513,10 +2355,497 @@ static void bq27xxx_battery_set_config(struct bq27xxx_device_info *di,
 	/* assume bq27xxx_battery_update() is called hereafter */
 }
 
+struct bq27220_dm_default_u16 {
+	const char *name;
+	u16 addr;
+	u16 val;
+};
+
+struct bq27220_dm_default_u8 {
+	const char *name;
+	u16 addr;
+	u8 val;
+};
+
+static const struct bq27220_dm_default_u16 bq27220_f7_dm_defaults_u16[] = {
+	/*
+	 * FCC_LIMIT + IGNORE_SD + FIXED_EDV0 + SC + EDV_CMP + CSYNC + CCT.
+	 * SC=1 selects the independent-charger learning path used by IP2315.
+	 */
+	{ "gauging-config", BQ27220_DM_GAUGING_CONFIG, 0x093B },
+	{ "emf", BQ27220_DM_EMF, 3526 },
+	{ "cedv-c0", BQ27220_DM_CEDV_C0, 36 },
+	{ "cedv-r0", BQ27220_DM_CEDV_R0, 1224 },
+	{ "cedv-t0", BQ27220_DM_CEDV_T0, 2624 },
+	{ "cedv-r1", BQ27220_DM_CEDV_R1, 2420 },
+	{ "start-dod0", BQ27220_DM_START_DOD0, 4120 },
+	{ "start-dod10", BQ27220_DM_START_DOD10, 3951 },
+	{ "start-dod20", BQ27220_DM_START_DOD20, 3841 },
+	{ "start-dod30", BQ27220_DM_START_DOD30, 3741 },
+	{ "start-dod40", BQ27220_DM_START_DOD40, 3653 },
+	{ "start-dod50", BQ27220_DM_START_DOD50, 3594 },
+	{ "start-dod60", BQ27220_DM_START_DOD60, 3554 },
+	{ "start-dod70", BQ27220_DM_START_DOD70, 3516 },
+	{ "start-dod80", BQ27220_DM_START_DOD80, 3466 },
+	{ "start-dod90", BQ27220_DM_START_DOD90, 3391 },
+	{ "start-dod100", BQ27220_DM_START_DOD100, 3010 },
+	{ "smoothing-start-voltage", BQ27220_DM_SMOOTHING_START_VOLTAGE,
+		3700 },
+	{ "smoothing-delta-voltage", BQ27220_DM_SMOOTHING_DELTA_VOLTAGE,
+		100 },
+	{ "max-smoothing-current", BQ27220_DM_MAX_SMOOTHING_CURRENT, 8000 },
+	{ "battery-low", BQ27220_DM_BATTERY_LOW, 700 },
+	{ "sleep-current", BQ27220_DM_SLEEP_CURRENT, 10 },
+};
+
+static const struct bq27220_dm_default_u8 bq27220_f7_dm_defaults_u8[] = {
+	{ "cedv-tc", BQ27220_DM_CEDV_TC, 11 },
+	{ "cedv-c1", BQ27220_DM_CEDV_C1, 0 },
+	{ "current-deadband", BQ27220_DM_CURRENT_DEADBAND, 5 },
+	/* SMEN + SMOOTHEOC_EN; keep this aligned with bq27220_profile.py. */
+	{ "smoothing-config", BQ27220_DM_SMOOTHING_CONFIG, 0x09 },
+	{ "eoc-smooth-current", BQ27220_DM_EOC_SMOOTH_CURRENT, 2 },
+	{ "eoc-smooth-current-time", BQ27220_DM_EOC_SMOOTH_CURRENT_TIME, 60 },
+	/* BQ27220 has no HIBERNATE mode; TRM 4.6 explicitly clears this. */
+	{ "hibernate-current", BQ27220_DM_HIBERNATE_CURRENT, 0 },
+};
+
+static int bq27220_battery_update_f7_profile(struct bq27xxx_device_info *di,
+						     bool *updated, bool force)
+{
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(bq27220_f7_dm_defaults_u16); i++) {
+		ret = bq27220_battery_update_dm_reg(di,
+				bq27220_f7_dm_defaults_u16[i].name,
+				bq27220_f7_dm_defaults_u16[i].addr,
+				bq27220_f7_dm_defaults_u16[i].val,
+				0, 0xffff, updated, force);
+		if (ret < 0)
+			return ret;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(bq27220_f7_dm_defaults_u8); i++) {
+		ret = bq27220_battery_update_dm_u8(di,
+				bq27220_f7_dm_defaults_u8[i].name,
+				bq27220_f7_dm_defaults_u8[i].addr,
+				bq27220_f7_dm_defaults_u8[i].val,
+				updated, force);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int bq27220_battery_program_config(struct bq27xxx_device_info *di,
+						  int capacity_mah,
+						  int design_voltage_mv,
+						  int fixed_edv0_mv,
+						  bool external_ntc, bool force)
+{
+	bool updated = false;
+	bool bat_insert_needed = false;
+	bool cfgupdate_active = false;
+	int ret, cleanup_ret, cfgupdate_state;
+
+	if (force && (capacity_mah <= 0 || capacity_mah > 32767 ||
+	    (design_voltage_mv != -EINVAL &&
+	     (design_voltage_mv < 0 || design_voltage_mv > 32767)) ||
+	    (fixed_edv0_mv != -EINVAL &&
+	     (fixed_edv0_mv < 0 || fixed_edv0_mv > 32767))))
+		return -EINVAL;
+
+	if (capacity_mah == -EINVAL &&
+	    design_voltage_mv == -EINVAL && fixed_edv0_mv == -EINVAL &&
+	    !external_ntc)
+		return 0;
+
+	ret = bq27xxx_battery_unseal(di);
+	if (ret < 0) {
+		/* The first key may have succeeded; restore SEALED if possible. */
+		cleanup_ret = bq27xxx_battery_seal(di);
+		if (cleanup_ret < 0)
+			dev_err(di->dev, "failed to seal after unseal error: %d\n",
+				cleanup_ret);
+		return ret;
+	}
+
+	BQ27XXX_MSLEEP(50);
+
+	ret = bq27220_battery_full_access(di);
+	if (ret < 0)
+		goto out_seal;
+
+	ret = bq27220_battery_set_cfgupdate(di, true);
+	if (ret < 0) {
+		cfgupdate_state = bq27220_battery_cfgupdate_active(di);
+		if (cfgupdate_state < 0)
+			dev_warn(di->dev,
+				 "cannot determine CFGUPDATE state after enter failure: %d\n",
+				 cfgupdate_state);
+		else
+			cfgupdate_active = cfgupdate_state;
+		goto out_exit_cfgupdate;
+	}
+	cfgupdate_active = true;
+
+	if (capacity_mah != -EINVAL) {
+		u16 fcc;
+		int fcc_target_mah = capacity_mah;
+
+#if BQ27220_FCC_INIT_USE_RECOMMENDED > 0
+		fcc_target_mah = min(BQ27220_FCC_INIT_TARGET_MAH, capacity_mah);
+#endif
+
+		/*
+		 * Do not send SET_PROFILE_1 here. That command switches the active
+		 * CEDV profile by loading its ROM image, which would overwrite a
+		 * learned FCC before userspace can restore it. Keep the currently
+		 * selected profile and update its RAM values in place.
+		 *
+		 * FCC is deliberately handled before Design Capacity, matching the
+		 * BQ27220 programming procedure and avoiding a capacity limit being
+		 * applied before the value being restored.
+		 */
+		ret = bq27220_battery_read_dm_reg(di,
+						  BQ27220_DM_FULL_CHARGE_CAP,
+						  &fcc);
+		if (ret < 0) {
+			dev_warn(di->dev, "cannot read bq27220 FCC: %d\n", ret);
+			if (force)
+				goto out_exit_cfgupdate;
+		} else if (force || fcc < BQ27220_FCC_INIT_MIN_MAH || fcc > 32767 ||
+			   (fcc == BQ27220_DEFAULT_FCC_MAH &&
+			    fcc_target_mah != BQ27220_DEFAULT_FCC_MAH) ||
+			   fcc > fcc_target_mah) {
+#if BQ27220_FCC_INIT_USE_RECOMMENDED > 0
+#else
+			dev_info(di->dev,
+				 "set bq27220 learned FCC = %d mAh (was %u)\n",
+				 fcc_target_mah, fcc);
+#endif
+			ret = bq27220_battery_update_dm_reg(di,
+							"full-charge-capacity",
+							BQ27220_DM_FULL_CHARGE_CAP,
+							fcc_target_mah, 0, 32767,
+							&updated, force);
+			if (ret < 0)
+				goto out_exit_cfgupdate;
+		} else {
+			dev_info(di->dev, "keep learned FCC %u mAh\n", fcc);
+		}
+
+		ret = bq27220_battery_update_dm_reg(di, "design-capacity",
+						     BQ27220_DM_DESIGN_CAPACITY,
+					     capacity_mah, 0, 32767,
+					     &updated, force);
+		if (ret < 0)
+			goto out_exit_cfgupdate;
+
+		ret = bq27220_battery_update_dm_reg(di, "near-full",
+					     BQ27220_DM_NEAR_FULL,
+					     capacity_mah / 10, 0, 32767,
+					     &updated, force);
+		if (ret < 0)
+			goto out_exit_cfgupdate;
+
+	}
+
+	if (design_voltage_mv != -EINVAL) {
+		ret = bq27220_battery_update_dm_reg(di, "design-voltage",
+					     BQ27220_DM_DESIGN_VOLTAGE,
+					     design_voltage_mv,
+					     0, 32767, &updated, force);
+		if (ret < 0)
+			goto out_exit_cfgupdate;
+	}
+
+	/* Gauging Configuration enables FIXED_EDV0, so always program it. */
+	if (fixed_edv0_mv == -EINVAL)
+		fixed_edv0_mv = BQ27220_DEFAULT_FIXED_EDV0_MV;
+
+	ret = bq27220_battery_update_dm_reg(di, "fixed-edv0",
+					     BQ27220_DM_FIXED_EDV0,
+					     fixed_edv0_mv,
+					     0, 32767, &updated, force);
+	if (ret < 0)
+		goto out_exit_cfgupdate;
+
+	ret = bq27220_battery_update_f7_profile(di, &updated, force);
+	if (ret < 0)
+		goto out_exit_cfgupdate;
+
+	{
+		u16 op_cfg_a;
+
+		ret = bq27220_battery_read_dm_reg(di,
+						  BQ27220_DM_OPERATION_CONFIG_A,
+						  &op_cfg_a);
+		if (ret < 0) {
+			dev_err(di->dev,
+				"failed to read bq27220 operation-config-a: %d\n",
+				ret);
+			goto out_exit_cfgupdate;
+		}
+
+		if (external_ntc) {
+			op_cfg_a |= BQ27220_DM_OP_CFG_A_TEMPS;
+			/* BIN is connected to the battery-pack NTC on CardputerZero.
+			 * With no board-side pullup, use the gauge's weak BIN pullup
+			 * so BIEnable can detect insertion when the pack is attached.
+			 */
+			op_cfg_a |= BQ27220_DM_OP_CFG_A_BI_PUP_EN;
+		} else {
+			op_cfg_a &= ~BQ27220_DM_OP_CFG_A_TEMPS;
+			op_cfg_a &= ~BQ27220_DM_OP_CFG_A_BI_PUP_EN;
+		}
+
+		ret = bq27220_battery_update_dm_reg(di, "operation-config-a",
+							BQ27220_DM_OPERATION_CONFIG_A,
+							op_cfg_a, 0, 0xffff,
+							&updated, force);
+		if (ret < 0)
+			goto out_exit_cfgupdate;
+
+		bat_insert_needed = !(op_cfg_a & BQ27220_DM_OP_CFG_A_BI_ENABLE);
+	}
+
+out_exit_cfgupdate:
+	if (cfgupdate_active) {
+		cleanup_ret = bq27220_battery_set_cfgupdate(di, false);
+		if (cleanup_ret < 0) {
+			dev_err(di->dev, "failed to exit bq27220 cfgupdate: %d\n",
+				cleanup_ret);
+			if (ret >= 0)
+				ret = cleanup_ret;
+		} else {
+			cfgupdate_active = false;
+		}
+	}
+
+	/* BIEnable=0 leaves battery presence under host control.  The
+	 * BAT_INSERT command is required even when all requested values already
+	 * matched, because no data-memory write is needed to trigger it. */
+	if (ret >= 0 && bat_insert_needed) {
+		cleanup_ret = bq27220_battery_mac_cmd(di, BQ27220_MAC_BAT_INSERT);
+		if (cleanup_ret < 0)
+			ret = cleanup_ret;
+		else
+			BQ27XXX_MSLEEP(300);
+	}
+
+out_seal:
+	cleanup_ret = bq27xxx_battery_seal(di);
+	if (cleanup_ret < 0) {
+		dev_err(di->dev, "failed to seal bq27220 after configuration: %d\n",
+			cleanup_ret);
+		if (ret >= 0)
+			ret = cleanup_ret;
+	}
+
+	return ret;
+}
+
+static int bq27220_battery_set_config(struct bq27xxx_device_info *di,
+				      struct power_supply_battery_info *info,
+				      bool force)
+{
+	int capacity_mah = -EINVAL;
+	int design_voltage_mv = -EINVAL;
+	int fixed_edv0_mv = -EINVAL;
+	u64 energy_uwh;
+	bool external_ntc;
+
+	if (info->charge_full_design_uah != -EINVAL)
+		capacity_mah = info->charge_full_design_uah / 1000;
+
+	if (info->voltage_max_design_uv != -EINVAL)
+		design_voltage_mv = info->voltage_max_design_uv / 1000;
+	else if (capacity_mah > 0 && info->energy_full_design_uwh > 0) {
+		/* BQ27220 has no Design Energy field. Derive Design Voltage. */
+		energy_uwh = info->energy_full_design_uwh;
+		design_voltage_mv = div64_u64(energy_uwh * 1000 +
+					       info->charge_full_design_uah / 2,
+					       info->charge_full_design_uah);
+	}
+
+	if (info->voltage_min_design_uv != -EINVAL)
+		fixed_edv0_mv = info->voltage_min_design_uv / 1000;
+
+	external_ntc = device_property_read_bool(di->dev, "ti,use-external-ntc");
+
+	return bq27220_battery_program_config(di, capacity_mah, design_voltage_mv,
+					     fixed_edv0_mv, external_ntc, force);
+}
+
+static int bq27220_battery_nah_to_mah(struct bq27xxx_device_info *di,
+				      u64 capacity_nah)
+{
+	u64 capacity_mah;
+
+	if (!capacity_nah)
+		return -EINVAL;
+
+	capacity_mah = div64_u64(capacity_nah + 500000, 1000000);
+	if (capacity_mah > 32767) {
+		dev_err(di->dev, "invalid bq27220 design capacity %llu nAh\n",
+			capacity_nah);
+		return -EINVAL;
+	}
+
+	return (int)capacity_mah;
+}
+
+static int bq27220_battery_read_design_dt(struct bq27xxx_device_info *di,
+					bool force, bool *found)
+{
+	int capacity_mah = -EINVAL;
+	int design_voltage_mv = -EINVAL;
+	int fixed_edv0_mv = -EINVAL;
+	u64 capacity_nah = 0, energy_nwh = 0;
+	u64 voltage_mv;
+	u32 val;
+	bool has_capacity = false, has_energy = false;
+	bool external_ntc = device_property_read_bool(di->dev,
+						      "ti,use-external-ntc");
+
+	*found = false;
+
+	if (!device_property_read_u64(di->dev,
+				      "ti,design-capacity-nanoamp-hours",
+				      &capacity_nah)) {
+		capacity_mah = bq27220_battery_nah_to_mah(di, capacity_nah);
+		has_capacity = capacity_mah != -EINVAL;
+	} else if (!device_property_read_u32(di->dev,
+					     "ti,design-capacity-microamp-hours",
+					     &val)) {
+		capacity_nah = (u64)val * 1000;
+		capacity_mah = bq27220_battery_nah_to_mah(di, capacity_nah);
+		has_capacity = capacity_mah != -EINVAL;
+	} else if (!device_property_read_u32(di->dev,
+					     "charge-full-design-microamp-hours",
+					     &val)) {
+		capacity_nah = (u64)val * 1000;
+		capacity_mah = bq27220_battery_nah_to_mah(di, capacity_nah);
+		has_capacity = capacity_mah != -EINVAL;
+	}
+
+	/*
+	 * Design Capacity is retained while the gauge remains powered.  When it
+	 * already matches the board profile, do not enter CONFIG UPDATE: exiting
+	 * that mode performs a soft reset and makes the gauge recalculate SOC.
+	 * A failed read is treated conservatively and falls through to the normal
+	 * initialization path.
+	 */
+	if (!force && has_capacity) {
+		/* Design Capacity is a 16-bit register; read both bytes. */
+		int current_capacity = bq27xxx_read(di, BQ27XXX_REG_DCAP, false);
+
+		if (current_capacity >= 0 && current_capacity == capacity_mah) {
+			dev_info(di->dev,
+				 "bq27220 design capacity %d mAh already matches profile; "
+				 "skip configuration reset\n", capacity_mah);
+			*found = true;
+			return 0;
+		}
+		if (current_capacity >= 0)
+			dev_info(di->dev,
+				 "bq27220 design capacity is %d mAh, profile requests %d mAh\n",
+				 current_capacity, capacity_mah);
+	}
+
+	if (!device_property_read_u64(di->dev,
+				      "ti,design-energy-nanowatt-hours",
+				      &energy_nwh)) {
+		has_energy = energy_nwh != 0;
+	} else if (!device_property_read_u32(di->dev,
+					     "ti,design-energy-microwatt-hours",
+					     &val)) {
+		energy_nwh = (u64)val * 1000;
+		has_energy = energy_nwh != 0;
+	} else if (!device_property_read_u32(di->dev,
+					     "energy-full-design-microwatt-hours",
+					     &val)) {
+		energy_nwh = (u64)val * 1000;
+		has_energy = energy_nwh != 0;
+	}
+
+	if (!device_property_read_u32(di->dev,
+				      "ti,design-voltage-microvolt",
+				      &val)) {
+		design_voltage_mv = val / 1000;
+		*found = true;
+	} else if (!device_property_read_u32(di->dev,
+					     "ti,design-voltage-millivolt",
+					     &val)) {
+		design_voltage_mv = val;
+		*found = true;
+	} else if (!device_property_read_u32(di->dev,
+					     "voltage-max-design-microvolt",
+					     &val)) {
+		design_voltage_mv = val / 1000;
+		*found = true;
+	} else if (has_capacity && has_energy) {
+		voltage_mv = div64_u64(energy_nwh * 1000 + capacity_nah / 2,
+				       capacity_nah);
+		if (voltage_mv <= 32767)
+			design_voltage_mv = (int)voltage_mv;
+		else
+			dev_err(di->dev, "invalid bq27220 design energy %llu nWh\n",
+				energy_nwh);
+	}
+
+	if (!device_property_read_u32(di->dev,
+				      "voltage-min-design-microvolt",
+				      &val)) {
+		fixed_edv0_mv = val / 1000;
+		*found = true;
+	}
+
+	*found = *found || capacity_mah != -EINVAL || design_voltage_mv != -EINVAL ||
+		external_ntc;
+
+	if (*found)
+		return bq27220_battery_program_config(di, capacity_mah,
+						     design_voltage_mv,
+						     fixed_edv0_mv, external_ntc,
+						     force);
+
+	return 0;
+}
+
+static int bq27220_battery_settings(struct bq27xxx_device_info *di, bool force)
+{
+	struct power_supply_battery_info *info;
+	bool found;
+	int ret;
+
+	ret = bq27220_battery_read_design_dt(di, force, &found);
+	if (ret < 0 || found)
+		return ret;
+
+	ret = power_supply_get_battery_info(di->bat, &info);
+	if (ret < 0)
+		return ret;
+
+	ret = bq27220_battery_set_config(di, info, force);
+	power_supply_put_battery_info(di->bat, info);
+	return ret;
+}
+
 static void bq27xxx_battery_settings(struct bq27xxx_device_info *di)
 {
 	struct power_supply_battery_info *info;
 	unsigned int min, max;
+
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		int ret = bq27220_battery_settings(di, false);
+
+		if (ret < 0)
+			dev_err(di->dev, "failed to configure bq27220 battery: %d\n", ret);
+		return;
+	}
 
 	if (power_supply_get_battery_info(di->bat, &info) < 0)
 		return;
@@ -1601,7 +2930,7 @@ static int bq27xxx_battery_read_charge(struct bq27xxx_device_info *di, u8 reg,
 	}
 
 	if (di->opts & BQ27XXX_O_ZERO)
-		charge *= BQ27XXX_CURRENT_CONSTANT / BQ27XXX_RS;
+		charge *= BQ27XXX_CURRENT_CONSTANT / di->rs_mohm;
 	else
 		charge *= 1000;
 
@@ -1637,6 +2966,33 @@ static inline int bq27xxx_battery_read_rc(struct bq27xxx_device_info *di,
 static inline int bq27xxx_battery_read_fcc(struct bq27xxx_device_info *di,
 					   union power_supply_propval *val)
 {
+	int fcc;
+
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		fcc = bq27xxx_read(di, BQ27XXX_REG_FCC, false);
+		if (fcc < 0)
+			return fcc;
+		if (fcc > 32767)
+			return -EIO;
+
+#if BQ27220_FCC_INIT_USE_RECOMMENDED > 0
+		{
+			int design_mah = bq27220_fcc_design_mah(di);
+			int base_mah;
+
+			if (design_mah > 0) {
+				base_mah = min(BQ27220_FCC_INIT_USE_RECOMMENDED,
+					       design_mah);
+				fcc = DIV_ROUND_CLOSEST(fcc * design_mah, base_mah);
+				if (fcc > design_mah)
+					fcc = design_mah;
+			}
+		}
+#endif
+		val->intval = fcc * 1000;
+		return 0;
+	}
+
 	return bq27xxx_battery_read_charge(di, BQ27XXX_REG_FCC, val);
 }
 
@@ -1666,7 +3022,7 @@ static int bq27xxx_battery_read_dcap(struct bq27xxx_device_info *di,
 	}
 
 	if (di->opts & BQ27XXX_O_ZERO)
-		dcap = (dcap << 8) * BQ27XXX_CURRENT_CONSTANT / BQ27XXX_RS;
+		dcap = (dcap << 8) * BQ27XXX_CURRENT_CONSTANT / di->rs_mohm;
 	else
 		dcap *= 1000;
 
@@ -1694,7 +3050,7 @@ static int bq27xxx_battery_read_energy(struct bq27xxx_device_info *di,
 	}
 
 	if (di->opts & BQ27XXX_O_ZERO)
-		ae *= BQ27XXX_POWER_CONSTANT / BQ27XXX_RS;
+		ae *= BQ27XXX_POWER_CONSTANT / di->rs_mohm;
 	else
 		ae *= 1000;
 
@@ -1776,9 +3132,11 @@ static int bq27xxx_battery_read_time(struct bq27xxx_device_info *di, u8 reg,
  */
 static bool bq27xxx_battery_overtemp(struct bq27xxx_device_info *di, u16 flags)
 {
-	if (di->opts & BQ27XXX_O_OTDC)
+	if (di->opts & BQ27XXX_O_BQ27220)
+		return flags & (BQ27220_FLAG_OTC | BQ27220_FLAG_OTD);
+	else if (di->opts & BQ27XXX_O_OTDC)
 		return flags & (BQ27XXX_FLAG_OTC | BQ27XXX_FLAG_OTD);
-        if (di->opts & BQ27XXX_O_UTOT)
+	else if (di->opts & BQ27XXX_O_UTOT)
 		return flags & BQ27XXX_FLAG_OT;
 
 	return false;
@@ -1804,6 +3162,8 @@ static bool bq27xxx_battery_dead(struct bq27xxx_device_info *di, u16 flags)
 		return flags & (BQ27000_FLAG_EDV1 | BQ27000_FLAG_EDVF);
 	else if (di->opts & BQ27Z561_O_BITS)
 		return flags & BQ27Z561_FLAG_FDC;
+	else if (di->opts & BQ27XXX_O_BQ27220)
+		return flags & (BQ27220_FLAG_FD | BQ27220_FLAG_SYSDWN);
 	else
 		return flags & (BQ27XXX_FLAG_SOC1 | BQ27XXX_FLAG_SOCF);
 }
@@ -1848,12 +3208,27 @@ static bool bq27xxx_battery_is_full(struct bq27xxx_device_info *di, int flags)
 		return (flags & BQ27000_FLAG_FC);
 	else if (di->opts & BQ27Z561_O_BITS)
 		return (flags & BQ27Z561_FLAG_FC);
+	else if (di->opts & BQ27XXX_O_BQ27220)
+		return (flags & BQ27220_FLAG_FC);
 	else
 		return (flags & BQ27XXX_FLAG_FC);
 }
 
+static int bq27xxx_battery_read_current(struct bq27xxx_device_info *di)
+{
+	int reg = BQ27XXX_REG_AI;
+	int curr;
+
+	if (di->opts & BQ27XXX_O_BQ27220)
+		curr = di->bus.read(di, BQ27220_REG_CURRENT, false);
+	else
+		curr = bq27xxx_read(di, reg, false);
+
+	return curr;
+}
+
 /*
- * Return the battery average current in µA and the status
+ * Return the battery current in µA and the status
  * Note that current can be negative signed as well
  * Or 0 if something fails.
  */
@@ -1867,7 +3242,7 @@ static int bq27xxx_battery_current_and_status(
 	int curr;
 	int flags;
 
-	curr = bq27xxx_read(di, BQ27XXX_REG_AI, false);
+	curr = bq27xxx_battery_read_current(di);
 	if (curr < 0) {
 		dev_err(di->dev, "error reading current\n");
 		return curr;
@@ -1889,7 +3264,7 @@ static int bq27xxx_battery_current_and_status(
 			curr = -curr;
 		}
 
-		curr = curr * BQ27XXX_CURRENT_CONSTANT / BQ27XXX_RS;
+		curr = curr * BQ27XXX_CURRENT_CONSTANT / di->rs_mohm;
 	} else {
 		/* Other gauges return signed value */
 		curr = (int)((s16)curr) * 1000;
@@ -1965,6 +3340,68 @@ static void bq27xxx_battery_poll(struct work_struct *work)
 	bq27xxx_battery_update(di);
 }
 
+static void bq27220_battery_reset_work(struct work_struct *work)
+{
+	struct bq27xxx_device_info *di =
+		container_of(work, struct bq27xxx_device_info, reset_work);
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&di->lock);
+	dev_info(di->dev, "bq27220 forced initialization started\n");
+	ret = bq27220_battery_settings(di, true);
+
+	/* Failed programming can also leave partially updated RAM values. */
+	di->charge_design_full = 0;
+	di->voltage_min_design = 0;
+	di->voltage_max_design = 0;
+	bq27xxx_battery_update_unlocked(di);
+	mutex_unlock(&di->lock);
+
+	power_supply_changed(di->bat);
+	if (ret < 0)
+		dev_err(di->dev, "bq27220 forced initialization failed: %d\n", ret);
+	else
+		dev_info(di->dev, "bq27220 forced initialization completed\n");
+
+	spin_lock_irqsave(&di->reset_lock, flags);
+	di->reset_busy = false;
+	spin_unlock_irqrestore(&di->reset_lock, flags);
+}
+
+static ssize_t bq27xxx_reset_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+	unsigned long flags;
+	int ret = 0;
+
+	if (!di || !(di->opts & BQ27XXX_O_BQ27220))
+		return -ENODEV;
+	if (!((count == 1 && buf[0] == '1') ||
+	      (count == 2 && buf[0] == '1' && buf[1] == '\n')))
+		return -EINVAL;
+
+	/* Do not take di->lock here: it is held throughout initialization. */
+	spin_lock_irqsave(&di->reset_lock, flags);
+	if (di->reset_stopping) {
+		ret = -ENODEV;
+	} else if (di->reset_suspended || di->reset_busy) {
+		ret = -EBUSY;
+	} else {
+		di->reset_busy = true;
+		if (!queue_work(system_long_wq, &di->reset_work)) {
+			di->reset_busy = false;
+			ret = -EBUSY;
+		}
+	}
+	spin_unlock_irqrestore(&di->reset_lock, flags);
+
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR_WO(bq27xxx_reset);
+
 /*
  * Get the average power in µW
  * Return < 0 if something fails.
@@ -1983,7 +3420,9 @@ static int bq27xxx_battery_pwr_avg(struct bq27xxx_device_info *di,
 	}
 
 	if (di->opts & BQ27XXX_O_ZERO)
-		val->intval = (power * BQ27XXX_POWER_CONSTANT) / BQ27XXX_RS;
+		val->intval = (power * BQ27XXX_POWER_CONSTANT) / di->rs_mohm;
+	else if (di->opts & BQ27XXX_O_BQ27220)
+		val->intval = (int)((s16)power) * 1000;
 	else
 		/* Other gauges return a signed value in units of 10mW */
 		val->intval = (int)((s16)power) * 10000;
@@ -2010,6 +3449,15 @@ static int bq27xxx_battery_capacity_level(struct bq27xxx_device_info *di,
 			level = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
 		else if (di->cache.flags & BQ27Z561_FLAG_FDC)
 			level = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
+		else
+			level = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
+	} else if (di->opts & BQ27XXX_O_BQ27220) {
+		if (di->cache.flags & BQ27220_FLAG_FC)
+			level = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
+		else if (di->cache.flags & (BQ27220_FLAG_FD | BQ27220_FLAG_SYSDWN))
+			level = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
+		else if (di->cache.flags & BQ27220_FLAG_TDA)
+			level = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
 		else
 			level = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
 	} else {
@@ -2047,6 +3495,55 @@ static int bq27xxx_battery_voltage(struct bq27xxx_device_info *di,
 
 	return 0;
 }
+
+static struct bq27xxx_device_info *
+bq27220_power_supply_dev_to_di(struct device *dev)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+
+	if (!psy)
+		return NULL;
+
+	return power_supply_get_drvdata(psy);
+}
+
+static ssize_t current_instant_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = bq27220_power_supply_dev_to_di(dev);
+	int curr;
+
+	if (!di || !(di->opts & BQ27XXX_O_BQ27220))
+		return -ENODEV;
+
+	mutex_lock(&di->lock);
+	curr = di->bus.read(di, BQ27220_REG_CURRENT, false);
+	mutex_unlock(&di->lock);
+	if (curr < 0)
+		return curr;
+
+	return sysfs_emit(buf, "%d\n", (int)((s16)curr) * 1000);
+}
+static DEVICE_ATTR_RO(current_instant);
+
+static ssize_t voltage_instant_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = bq27220_power_supply_dev_to_di(dev);
+	int volt;
+
+	if (!di || !(di->opts & BQ27XXX_O_BQ27220))
+		return -ENODEV;
+
+	mutex_lock(&di->lock);
+	volt = di->bus.read(di, BQ27220_REG_VOLTAGE, false);
+	mutex_unlock(&di->lock);
+	if (volt < 0)
+		return volt;
+
+	return sysfs_emit(buf, "%d\n", volt * 1000);
+}
+static DEVICE_ATTR_RO(voltage_instant);
 
 /*
  * Return the design maximum battery Voltage in microvolts, or < 0 if something
@@ -2118,17 +3615,15 @@ static int bq27xxx_simple_value(int value,
 	return 0;
 }
 
-static int bq27xxx_battery_get_property(struct power_supply *psy,
+static int bq27xxx_battery_get_property_unlocked(struct power_supply *psy,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
 {
 	int ret = 0;
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
 
-	mutex_lock(&di->lock);
 	if (time_is_before_jiffies(di->last_update + 5 * HZ))
 		bq27xxx_battery_update_unlocked(di);
-	mutex_unlock(&di->lock);
 
 	if (psp != POWER_SUPPLY_PROP_PRESENT && di->cache.flags < 0)
 		return di->cache.flags;
@@ -2141,7 +3636,12 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		ret = bq27xxx_battery_voltage(di, val);
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
-		val->intval = di->cache.flags < 0 ? 0 : 1;
+		if (di->cache.flags < 0)
+			val->intval = 0;
+		else if (di->opts & BQ27XXX_O_BQ27220)
+			val->intval = !!(di->cache.flags & BQ27220_FLAG_BATTPRES);
+		else
+			val->intval = 1;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = bq27xxx_battery_current_and_status(di, val, NULL, NULL);
@@ -2216,12 +3716,43 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	return ret;
 }
 
+static int bq27xxx_battery_get_property(struct power_supply *psy,
+				      enum power_supply_property psp,
+				      union power_supply_propval *val)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+	int ret;
+
+	mutex_lock(&di->lock);
+	ret = bq27xxx_battery_get_property_unlocked(psy, psp, val);
+	mutex_unlock(&di->lock);
+	return ret;
+}
+
 static void bq27xxx_external_power_changed(struct power_supply *psy)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
 
 	/* After charger plug in/out wait 0.5s for things to stabilize */
 	mod_delayed_work(system_percpu_wq, &di->work, HZ / 2);
+}
+
+static void bq27xxx_battery_read_dt(struct bq27xxx_device_info *di)
+{
+	u32 rs_mohm;
+
+	di->rs_mohm = BQ27XXX_DEFAULT_RS;
+
+	if (device_property_read_u32(di->dev, "ti,resistor-sense-mohm",
+				     &rs_mohm))
+		return;
+
+	if (!rs_mohm) {
+		dev_err(di->dev, "invalid ti,resistor-sense-mohm 0\n");
+		return;
+	}
+
+	di->rs_mohm = rs_mohm;
 }
 
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
@@ -2235,6 +3766,11 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	int ret;
 
 	INIT_DELAYED_WORK(&di->work, bq27xxx_battery_poll);
+	INIT_WORK(&di->reset_work, bq27220_battery_reset_work);
+	spin_lock_init(&di->reset_lock);
+	di->reset_busy = false;
+	di->reset_stopping = false;
+	di->reset_suspended = false;
 	ret = devm_mutex_init(di->dev, &di->lock);
 	if (ret)
 		return ret;
@@ -2243,6 +3779,7 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	di->unseal_key = bq27xxx_chip_data[di->chip].unseal_key;
 	di->dm_regs    = bq27xxx_chip_data[di->chip].dm_regs;
 	di->opts       = bq27xxx_chip_data[di->chip].opts;
+	bq27xxx_battery_read_dt(di);
 
 	psy_desc = devm_kzalloc(di->dev, sizeof(*psy_desc), GFP_KERNEL);
 	if (!psy_desc)
@@ -2260,12 +3797,63 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 		return dev_err_probe(di->dev, PTR_ERR(di->bat),
 				     "failed to register battery\n");
 
+	/* Configure RAM before exposing the custom attributes to userspace. */
+	mutex_lock(&di->lock);
 	bq27xxx_battery_settings(di);
+	mutex_unlock(&di->lock);
+
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		ret = device_create_file(di->dev, &dev_attr_bq27xxx_mac);
+		if (ret)
+			return dev_err_probe(di->dev, ret,
+					     "failed to create bq27xxx_mac\n");
+
+		/* bq27xxx_fcc is disabled for now: do not expose the raw FCC. */
+#if 0
+		ret = device_create_file(di->dev, &dev_attr_bq27xxx_fcc);
+		if (ret) {
+			device_remove_file(di->dev, &dev_attr_bq27xxx_mac);
+			return dev_err_probe(di->dev, ret,
+					     "failed to create bq27xxx_fcc\n");
+		}
+#endif
+
+		ret = device_create_file(&di->bat->dev,
+					 &dev_attr_current_instant);
+		if (ret) {
+			/* device_remove_file(di->dev, &dev_attr_bq27xxx_fcc); */
+			device_remove_file(di->dev, &dev_attr_bq27xxx_mac);
+			return dev_err_probe(di->dev, ret,
+					     "failed to create current_instant\n");
+		}
+
+		ret = device_create_file(&di->bat->dev,
+					 &dev_attr_voltage_instant);
+		if (ret) {
+			device_remove_file(&di->bat->dev,
+					   &dev_attr_current_instant);
+			/* device_remove_file(di->dev, &dev_attr_bq27xxx_fcc); */
+			device_remove_file(di->dev, &dev_attr_bq27xxx_mac);
+			return dev_err_probe(di->dev, ret,
+					     "failed to create voltage_instant\n");
+		}
+	}
+
 	bq27xxx_battery_update(di);
 
 	mutex_lock(&bq27xxx_list_lock);
 	list_add(&di->list, &bq27xxx_battery_devices);
 	mutex_unlock(&bq27xxx_list_lock);
+
+	/* Publish reset only after setup; teardown can now drain all work. */
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		ret = device_create_file(di->dev, &dev_attr_bq27xxx_reset);
+		if (ret) {
+			bq27xxx_battery_teardown(di);
+			return dev_err_probe(di->dev, ret,
+					     "failed to create bq27xxx_reset\n");
+		}
+	}
 
 	return 0;
 }
@@ -2273,6 +3861,21 @@ EXPORT_SYMBOL_GPL(bq27xxx_battery_setup);
 
 void bq27xxx_battery_teardown(struct bq27xxx_device_info *di)
 {
+	unsigned long flags;
+
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		spin_lock_irqsave(&di->reset_lock, flags);
+		di->reset_stopping = true;
+		spin_unlock_irqrestore(&di->reset_lock, flags);
+		device_remove_file(di->dev, &dev_attr_bq27xxx_reset);
+		cancel_work_sync(&di->reset_work);
+
+		device_remove_file(&di->bat->dev, &dev_attr_voltage_instant);
+		device_remove_file(&di->bat->dev, &dev_attr_current_instant);
+		/* device_remove_file(di->dev, &dev_attr_bq27xxx_fcc); */
+		device_remove_file(di->dev, &dev_attr_bq27xxx_mac);
+	}
+
 	mutex_lock(&bq27xxx_list_lock);
 	list_del(&di->list);
 	mutex_unlock(&bq27xxx_list_lock);
@@ -2290,16 +3893,29 @@ EXPORT_SYMBOL_GPL(bq27xxx_battery_teardown);
 static int bq27xxx_battery_suspend(struct device *dev)
 {
 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+	unsigned long flags;
 
-	cancel_delayed_work(&di->work);
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		spin_lock_irqsave(&di->reset_lock, flags);
+		di->reset_suspended = true;
+		spin_unlock_irqrestore(&di->reset_lock, flags);
+		flush_work(&di->reset_work);
+	}
+	cancel_delayed_work_sync(&di->work);
 	return 0;
 }
 
 static int bq27xxx_battery_resume(struct device *dev)
 {
 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+	unsigned long flags;
 
 	schedule_delayed_work(&di->work, 0);
+	if (di->opts & BQ27XXX_O_BQ27220) {
+		spin_lock_irqsave(&di->reset_lock, flags);
+		di->reset_suspended = false;
+		spin_unlock_irqrestore(&di->reset_lock, flags);
+	}
 	return 0;
 }
 #endif /* CONFIG_PM_SLEEP */

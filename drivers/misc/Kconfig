@@ -76,6 +76,14 @@ config AD525X_DPOT_SPI
 	  To compile this driver as a module, choose M here: the
 	  module will be called ad525x_dpot-spi.
 
+config CARDPUTERZERO_POWERFAIL_SUO
+	tristate "Cardputer Zero power-fail sync/unmount/off"
+	depends on OF && GPIOLIB && MAGIC_SYSRQ
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  "cardputerzero,powerfail-suo": on the power-fail GPIO, backlight off
+	  and SysRq S (sync), U (remount read-only), O (off).
+
 config DUMMY_IRQ
 	tristate "Dummy IRQ handler"
 	help
