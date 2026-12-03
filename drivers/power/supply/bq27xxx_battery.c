@@ -121,6 +121,7 @@
 
 #define BQ27220_MAC_SEALED		0x0030
 #define BQ27220_MAC_BAT_INSERT		0x000d
+#define BQ27220_MAC_RESET		0x0041
 #define BQ27220_MAC_ENTER_CFG_UPDATE	0x0090
 #define BQ27220_MAC_EXIT_CFG_REINIT	0x0091
 #define BQ27220_MAC_FULL_ACCESS		0xffff
@@ -2697,6 +2698,28 @@ static int bq27220_battery_nah_to_mah(struct bq27xxx_device_info *di,
 	return (int)capacity_mah;
 }
 
+static void bq27220_battery_clear_stuck_fcc(struct bq27xxx_device_info *di)
+{
+	int fcc = bq27xxx_read(di, BQ27XXX_REG_FCC, false);
+	int rc = bq27xxx_read(di, BQ27XXX_REG_RC, false);
+
+	if (fcc <= 32767 && rc <= 32767)
+		return;
+
+	dev_warn(di->dev, "bq27220 FCC 0x%04x RC 0x%04x invalid, resetting gauge\n",
+		 fcc, rc);
+
+	if (bq27xxx_battery_unseal(di) < 0)
+		return;
+
+	BQ27XXX_MSLEEP(50);
+
+	if (bq27220_battery_mac_cmd(di, BQ27220_MAC_RESET) < 0)
+		return;
+
+	BQ27XXX_MSLEEP(2000);
+}
+
 static int bq27220_battery_read_design_dt(struct bq27xxx_device_info *di,
 					bool force, bool *found)
 {
@@ -2711,6 +2734,7 @@ static int bq27220_battery_read_design_dt(struct bq27xxx_device_info *di,
 						      "ti,use-external-ntc");
 
 	*found = false;
+	bq27220_battery_clear_stuck_fcc(di);
 
 	if (!device_property_read_u64(di->dev,
 				      "ti,design-capacity-nanoamp-hours",
