@@ -2710,14 +2710,24 @@ static void bq27220_battery_clear_stuck_fcc(struct bq27xxx_device_info *di)
 		 fcc, rc);
 
 	if (bq27xxx_battery_unseal(di) < 0)
-		return;
+		goto out_seal;
 
 	BQ27XXX_MSLEEP(50);
 
 	if (bq27220_battery_mac_cmd(di, BQ27220_MAC_RESET) < 0)
-		return;
+		goto out_seal;
 
 	BQ27XXX_MSLEEP(2000);
+
+	fcc = bq27xxx_read(di, BQ27XXX_REG_FCC, false);
+	rc = bq27xxx_read(di, BQ27XXX_REG_RC, false);
+
+	if (fcc > 32767 || rc > 32767)
+		dev_err(di->dev, "bq27220 FCC 0x%04x RC 0x%04x still invalid after reset\n",
+			fcc, rc);
+
+out_seal:
+	bq27xxx_battery_seal(di);
 }
 
 static int bq27220_battery_read_design_dt(struct bq27xxx_device_info *di,
